@@ -121,14 +121,18 @@ def analyzer():
     cache = {}
     period = 1.0 / FPS
     sent = 0.0
+    # Fixed schedule on the monotonic clock: every frame at its due time, without
+    # computation time and sleep() inaccuracies adding up
+    due = time.monotonic()
     while True:
-        t0 = time.time()
+        t0 = time.monotonic()
+        wall = time.time()
         with lock:
             rate, last = stream["rate"], stream["last"]
             win = 2048 if rate <= 48000 else (4096 if rate <= 96000 else 8192)
             idx = (np.arange(ring_pos - win, ring_pos)) % len(ring)
             x = ring[idx].copy()
-        if t0 - last > 0.5:
+        if wall - last > 0.5:
             text = ";".join(["0"] * BANDS)
         else:
             key = (rate, win)
@@ -153,7 +157,7 @@ def analyzer():
             lvl = np.clip((db - (ref - RANGE_DB)) / RANGE_DB, 0, 1)
             text = ";".join(str(int(v * 1000)) for v in lvl)
         frames.append((t0 + DELAY, text))
-        now = time.time()
+        now = time.monotonic()
         while frames and frames[0][0] <= now:
             _, txt = frames.popleft()
             # Send unchanged frames (silence) only twice per second instead of 30 times
@@ -164,7 +168,12 @@ def analyzer():
                 current["text"] = txt
                 current["seq"] += 1
                 cond.notify_all()
-        time.sleep(max(0.0, period - (time.time() - t0)))
+        due += period
+        wait = due - time.monotonic()
+        if wait < -period:   # far behind (e.g. Pi briefly busy): restart the schedule
+            due = time.monotonic()
+        elif wait > 0:
+            time.sleep(wait)
 
 
 class Handler(BaseHTTPRequestHandler):

@@ -9,7 +9,10 @@ import android.graphics.PixelFormat;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffXfermode;
 import android.graphics.Rect;
-import android.os.SystemClock;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Process;
+import android.view.Choreographer;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 
@@ -17,6 +20,7 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.Arrays;
 
 /**
  * LED bar (spectrum) drawn on its own surface on top of the web page.
@@ -30,28 +34,59 @@ import java.net.URL;
  * the data itself (Server-Sent Events from the Pi). Look and motion match the
  * bar in index.html (40 columns, 10 rows).
  *
+ * Smooth: frames are drawn in step with the display (Choreographer), not after
+ * Thread.sleep. The frames from the Pi arrive irregularly over Wi-Fi (two in
+ * quick succession, then a gap), so they pass through a small buffer
+ * (PLAYOUT_NS), get evenly spaced timestamps and are blended between two
+ * frames. No frame is lost and none is shown twice.
+ *
  * Drawn sparingly: the dark grid and the fully lit bar are prepared as bitmaps.
- * Each frame only redraws the strip of changed columns: copy the grid, copy the
- * lit part of each column, draw the peak.
+ * A frame is only drawn when a column visibly changes, and then only the strip
+ * of changed columns: copy the grid, copy the lit part of each column, draw
+ * the peak.
  */
-class SpectrumBar extends SurfaceView implements SurfaceHolder.Callback {
+class SpectrumBar extends SurfaceView implements SurfaceHolder.Callback, Choreographer.FrameCallback {
 
     private static final int N = 40, M = 10;
-    private static final long FRAME_MS = 33;        // 30 fps = rate of the data from the Pi
-    private static final long SIGNAL_MS = 4000;     // keep showing this long without signal
-    // Bar motion per frame (30 fps): fraction of the way to the new value, and peak fall
-    private static final float RISE = 1f, FALL = .6f, PEAK_DROP = .04f;
+    private static final long PERIOD_NS = 33_333_333L;      // 30 fps = rate of the data from the Pi
+    private static final long PLAYOUT_NS = 50_000_000L;     // buffer against Wi-Fi jitter
+    private static final long RESYNC_NS = 150_000_000L;     // larger deviation: restart the timing
+    private static final long STALE_NS = 1_000_000_000L;    // no more data: bars fall
+    private static final long SIGNAL_NS = 4_000_000_000L;   // keep showing this long without signal
+    private static final long IDLE_MS = 200;                // bar off: check this often
+    // Motion per 1/30 s: rise immediately, fraction of the fall to the new value, peak fall
+    private static final float FALL = .6f, PEAK_DROP = .04f;
     private static final int[][] BANDS = {{0, 5}, {5, 8}, {8, 10}};  // rows [from, to) per colour
+    private static final int CAP = 8;                       // frames in the buffer
 
-    private volatile float[] target = new float[N];
-    private volatile long lastData = 0, lastSignal = 0;
+    private volatile long lastData = 0, lastSignal = 0;     // System.nanoTime()
     private volatile boolean allowed = false, dialogOpen = false, displayOff = false;
     private volatile String url = "";
     private volatile int[] colors = {0xFF3E8C9C, 0xFFE9A24F, 0xFFF2E6D0};  // low, mid, high
-    private volatile boolean alive = true;
-    private volatile Thread drawThread;
+    private volatile boolean alive = true, drawing = false;
+    private HandlerThread drawThread;   // UI thread only
+
+    // Buffer of received frames: network thread writes, drawing thread reads (under bufLock)
+    private final Object bufLock = new Object();
+    private final float[][] bufVal = new float[CAP][N];
+    private final long[] bufAt = new long[CAP];
+    private int bufHead = 0, bufCount = 0;
+
+    // Used by the network thread only
+    private final int[] raw = new int[256];
+    private long lastStamp = 0;
 
     // Used by the drawing thread only
+    private Choreographer choreo;
+    private Handler loop;
+    private final float[] lv = new float[N], pk = new float[N], tg = new float[N];
+    private final int[] lit = new int[N], peak = new int[N], shown = new int[N];
+    private boolean visible, first, full;
+    private long prevFrame;
+    private final Runnable resume = new Runnable() {
+        @Override
+        public void run() { if (drawing) choreo.postFrameCallback(SpectrumBar.this); }
+    };
     private final int[] colX0 = new int[N], colX1 = new int[N], rowY0 = new int[M], rowY1 = new int[M];
     private Bitmap gridBmp, litBmp;     // dark grid / all cells lit
     private int[] bmpColors;
@@ -66,7 +101,10 @@ class SpectrumBar extends SurfaceView implements SurfaceHolder.Callback {
         copy.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SRC));  // replace instead of blend
         Thread net = new Thread(new Runnable() {
             @Override
-            public void run() { receive(); }
+            public void run() {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY);
+                receive();
+            }
         }, "nowplaying-spectrum");
         net.setDaemon(true);
         net.start();
@@ -79,7 +117,7 @@ class SpectrumBar extends SurfaceView implements SurfaceHolder.Callback {
         for (int i = 0; i < 3; i++) {
             try { c[i] = Color.parseColor(in[i]); } catch (Exception ignored) { /* keep old colour */ }
         }
-        colors = c;
+        if (!Arrays.equals(c, colors)) colors = c;   // rebuild the grid only for new colours
         url = spectrumUrl == null ? "" : spectrumUrl;
         allowed = on && !url.isEmpty();
     }
@@ -105,8 +143,9 @@ class SpectrumBar extends SurfaceView implements SurfaceHolder.Callback {
                     c.setRequestProperty("Accept", "text/event-stream");
                     BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
                     String line;
+                    lastStamp = 0;
                     while (wanted() && u.equals(url) && (line = r.readLine()) != null) {
-                        if (line.startsWith("data:")) onData(line.substring(5).trim());
+                        if (line.startsWith("data:")) onData(line);
                     }
                 } catch (Exception ignored) {
                     // service unreachable: try again shortly
@@ -118,33 +157,93 @@ class SpectrumBar extends SurfaceView implements SurfaceHolder.Callback {
         }
     }
 
-    private void onData(String data) {
-        String[] arr = data.split(";");
-        if (arr.length == 0) return;
-        float[] t = new float[N];
-        float sum = 0;
-        for (int i = 0; i < N; i++) {
-            int v = 0;
-            try { v = Integer.parseInt(arr[i * arr.length / N].trim()); } catch (NumberFormatException ignored) { }
-            t[i] = Math.max(0f, Math.min(1f, v / 1000f));
-            sum += t[i];
+    /** Parse "data: 0;120;530;..." without temporary objects and put it into the buffer. */
+    private void onData(String line) {
+        int n = 0, v = 0;
+        for (int k = 5, len = line.length(); k <= len; k++) {
+            char ch = k < len ? line.charAt(k) : ';';
+            if (ch >= '0' && ch <= '9') {
+                if (v < 100000) v = v * 10 + (ch - '0');
+            } else if (ch == ';') {
+                if (n < raw.length) raw[n++] = v;
+                v = 0;
+            }
         }
-        target = t;
-        long now = SystemClock.elapsedRealtime();
+        if (n == 0) return;
+
+        // Even timestamps: count on at 30 fps and only gently follow the actual
+        // arrival. After a gap (the Pi sends silence only twice per second) or a
+        // large deviation, start over.
+        long now = System.nanoTime();
+        long expect = lastStamp + PERIOD_NS, stamp;
+        if (lastStamp == 0 || Math.abs(now - expect) > RESYNC_NS) stamp = now;
+        else stamp = expect + (now - expect) / 8;
+        stamp = Math.max(stamp, lastStamp + 1);
+        lastStamp = stamp;
+
+        float sum = 0;
+        synchronized (bufLock) {
+            if (bufCount == CAP) { bufHead = (bufHead + 1) % CAP; bufCount--; }  // drop the oldest
+            int slot = (bufHead + bufCount) % CAP;
+            float[] t = bufVal[slot];
+            for (int i = 0; i < N; i++) {
+                t[i] = Math.max(0f, Math.min(1f, raw[i * n / N] / 1000f));
+                sum += t[i];
+            }
+            bufAt[slot] = stamp;
+            bufCount++;
+        }
         lastData = now;
         if (sum > .2f) lastSignal = now;
+    }
+
+    /** Value at time t from the buffer, blended between two frames. */
+    private boolean sample(long t, float[] out) {
+        synchronized (bufLock) {
+            if (bufCount == 0) return false;
+            // drop frames that are completely in the past
+            while (bufCount >= 2 && bufAt[(bufHead + 1) % CAP] <= t) {
+                bufHead = (bufHead + 1) % CAP;
+                bufCount--;
+            }
+            int a = bufHead, b = (a + 1) % CAP;
+            float[] va = bufVal[a];
+            long span = bufCount >= 2 ? bufAt[b] - bufAt[a] : 0;
+            if (span <= 0 || span > RESYNC_NS || t <= bufAt[a]) {
+                // a single frame, or after a gap: don't blend (rise stays immediate)
+                System.arraycopy(va, 0, out, 0, N);
+            } else {
+                float f = (float) (t - bufAt[a]) / span;
+                float[] vb = bufVal[b];
+                for (int i = 0; i < N; i++) out[i] = va[i] + (vb[i] - va[i]) * f;
+            }
+            return true;
+        }
     }
 
     // ------------------------------------------------------------ Drawing
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
-        Thread t = new Thread(new Runnable() {
-            @Override
-            public void run() { drawLoop(); }
-        }, "nowplaying-bar");
-        t.setDaemon(true);
-        drawThread = t;
+        HandlerThread t = new HandlerThread("nowplaying-bar", Process.THREAD_PRIORITY_DISPLAY);
         t.start();
+        drawThread = t;
+        new Handler(t.getLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                choreo = Choreographer.getInstance();   // this thread's Choreographer
+                loop = new Handler();
+                gridBmp = null;     // new surface: rebuild bitmaps
+                visible = false;
+                first = true;
+                full = true;
+                prevFrame = 0;
+                Arrays.fill(lv, 0);
+                Arrays.fill(pk, 0);
+                Arrays.fill(shown, -1);
+                drawing = true;
+                choreo.postFrameCallback(SpectrumBar.this);
+            }
+        });
     }
 
     @Override
@@ -152,62 +251,62 @@ class SpectrumBar extends SurfaceView implements SurfaceHolder.Callback {
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
-        Thread t = drawThread;
+        drawing = false;
+        HandlerThread t = drawThread;
         drawThread = null;
         if (t != null) {
+            t.quitSafely();
             try { t.join(500); } catch (InterruptedException ignored) { }
         }
     }
 
-    private void drawLoop() {
-        float[] lv = new float[N], pk = new float[N];
-        int[] lit = new int[N], peak = new int[N], shown = new int[N];
-        boolean visible = false, first = true;
-        boolean full = true;   // draw everything on the next frame
-        gridBmp = null;        // new surface: rebuild bitmaps
-        while (alive && drawThread == Thread.currentThread()) {
-            long t0 = SystemClock.elapsedRealtime();
-            // Only show the bar while the Pi actually delivers a signal (music played directly on the WiiM: none)
-            boolean show = wanted() && t0 - lastSignal <= SIGNAL_MS;
-            if (!show) {
-                if (visible || first) {
-                    clear();
-                    visible = false;
-                    first = false;
-                    full = true;
-                    for (int i = 0; i < N; i++) { lv[i] = 0; pk[i] = 0; shown[i] = -1; }
-                }
-                pause(200);
-                continue;
+    /** One frame, in step with the display. */
+    @Override
+    public void doFrame(long frameNs) {
+        if (!drawing) return;
+        // Only show the bar while the Pi actually delivers a signal (music played directly on the WiiM: none)
+        boolean show = wanted() && frameNs - lastSignal <= SIGNAL_NS;
+        if (!show) {
+            if (visible || first) {
+                clear();
+                visible = false;
+                first = false;
+                full = true;
+                Arrays.fill(lv, 0);
+                Arrays.fill(pk, 0);
+                Arrays.fill(shown, -1);
             }
-            float[] tg = t0 - lastData > 1000 ? new float[N] : target;
-            int[] col = colors;
-            int from = N, to = -1;   // changed columns [from, to]
-            for (int i = 0; i < N; i++) {
-                // Rise immediately (no delay), fall within a few frames, peaks drop in just over 0.8 s
-                lv[i] += (tg[i] - lv[i]) * (tg[i] > lv[i] ? RISE : FALL);
-                pk[i] = lv[i] >= pk[i] ? lv[i] : Math.max(lv[i], pk[i] - PEAK_DROP);
-                lit[i] = Math.round(lv[i] * M);
-                peak[i] = Math.max(lit[i], Math.round(pk[i] * M)) - 1;
-                int key = lit[i] * 16 + peak[i];
-                if (shown[i] != key) {
-                    shown[i] = key;
-                    if (i < from) from = i;
-                    to = i;
-                }
-            }
-            if (full || col != bmpColors) { from = 0; to = N - 1; }
-            if (to >= 0) {
-                if (paint(lit, peak, col, from, to)) { visible = true; full = false; }
-                else full = true;   // not drawn: catch up on everything next time
-            }
-            pause(FRAME_MS - (SystemClock.elapsedRealtime() - t0));
+            prevFrame = 0;
+            loop.postDelayed(resume, IDLE_MS);
+            return;
         }
-    }
+        // Motion by the time actually elapsed, in units of 1/30 s
+        float u = prevFrame == 0 ? 1f : Math.min(3f, (frameNs - prevFrame) / (float) PERIOD_NS);
+        prevFrame = frameNs;
+        if (frameNs - lastData > STALE_NS || !sample(frameNs - PLAYOUT_NS, tg)) Arrays.fill(tg, 0);
+        float fallK = 1f - (float) Math.pow(1f - FALL, u), drop = PEAK_DROP * u;
 
-    private static void pause(long ms) {
-        if (ms <= 0) return;
-        try { Thread.sleep(ms); } catch (InterruptedException ignored) { }
+        int[] col = colors;
+        int from = N, to = -1;   // changed columns [from, to]
+        for (int i = 0; i < N; i++) {
+            // Rise immediately, fall within a few frames, peaks drop in just over 0.8 s
+            lv[i] += (tg[i] - lv[i]) * (tg[i] > lv[i] ? 1f : fallK);
+            pk[i] = lv[i] >= pk[i] ? lv[i] : Math.max(lv[i], pk[i] - drop);
+            lit[i] = Math.round(lv[i] * M);
+            peak[i] = Math.max(lit[i], Math.round(pk[i] * M)) - 1;
+            int key = lit[i] * 16 + peak[i];
+            if (shown[i] != key) {
+                shown[i] = key;
+                if (i < from) from = i;
+                to = i;
+            }
+        }
+        if (full || col != bmpColors) { from = 0; to = N - 1; }
+        if (to >= 0) {
+            if (paint(lit, peak, col, from, to)) { visible = true; full = false; }
+            else full = true;   // not drawn: catch up on everything next time
+        }
+        if (drawing) choreo.postFrameCallback(this);
     }
 
     /** Clear the surface (transparent). */
