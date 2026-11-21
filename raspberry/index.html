@@ -140,25 +140,25 @@
   body.big #ctls { left: auto; right: 5vw; bottom: 6.75vh; }
   body.big #prog { bottom: 2.6vh; }
   /* View switch: three segments, always in the same spot at the very top right. Each segment
-     shows its view as a small pictogram (cover, text lines, bar); the active view's segment is
-     highlighted. Tapping selects that view directly. The rest of the top row sits to its left. */
+     shows its view as a small pictogram (cover, text lines, bar); the active view's pictogram is
+     slightly brighter. Tapping selects that view directly. The rest of the top row sits to its left. */
   #views { display: none; position: absolute; right: 5vw; top: 5vh; width: 25.5vh; height: 9vh;
     box-sizing: border-box; border-radius: 4.5vh; overflow: hidden;
-    border: 1px solid rgba(255,255,255,.18); background: rgba(255,255,255,.07);
     -webkit-transform: translateZ(0); transform: translateZ(0); -webkit-tap-highlight-color: transparent; }
   body.canbar #views { display: block; }
   body.canbar #tops { right: calc(5vw + 28vh); }
-  #views div { float: left; width: 33.33%; height: 100%; position: relative; color: rgba(255,255,255,.32); }
-  #views svg { position: absolute; left: 50%; top: 50%; width: 5.4vh; height: 5.4vh; margin: -2.7vh 0 0 -2.7vh;
+  #views div { float: left; width: 33.33%; height: 100%; position: relative; color: rgba(255,255,255,.16); }
+  #views svg { position: absolute; left: 50%; top: 50%; width: 4.4vh; height: 4.4vh; margin: -2.2vh 0 0 -2.2vh;
     fill: currentColor; }
-  #views.v-full .vf, #views.v-big .vb, #views.v-cover .vc { color: #fff; background: rgba(255,255,255,.17); }
+  /* deliberately subtle: no border, no field; the active view is just slightly brighter */
+  #views.v-full .vf, #views.v-big .vb, #views.v-cover .vc { color: rgba(255,255,255,.5); }
   /* ---------- Cover only: centred and as large as possible; of all the buttons only the
      view switch remains (subdued), so you can get back ---------- */
   body.coveronly .info, body.coveronly #ctls, body.coveronly #swbtn, body.coveronly #plbtn { display: none; }
   body.coveronly #prog, body.coveronly #plist { display: none !important; }
   body.coveronly .top { -webkit-justify-content: center; justify-content: center; }
   body.coveronly .cover { width: 90vh; height: 90vh; }
-  body.coveronly #views { opacity: .55; }
+  body.coveronly #views { opacity: .6; }
   #stop .play, body.paused #stop .stop { display: none; }   /* paused: stop turns into play */
   body.paused #stop .play { display: block; }
   .ctl.done { color: #fff; background: rgba(255,255,255,.22); }   /* briefly highlighted: tracks added */
