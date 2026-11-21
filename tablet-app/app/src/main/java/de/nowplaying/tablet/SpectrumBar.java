@@ -12,6 +12,7 @@ import android.graphics.Rect;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Process;
+import android.util.Log;
 import android.view.Choreographer;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -36,9 +37,14 @@ import java.util.Arrays;
  *
  * Smooth: frames are drawn in step with the display (Choreographer), not after
  * Thread.sleep. The frames from the Pi arrive irregularly over Wi-Fi (two in
- * quick succession, then a gap), so they pass through a small buffer
- * (PLAYOUT_NS), get evenly spaced timestamps and are blended between two
- * frames. No frame is lost and none is shown twice.
+ * quick succession, then a gap), so they get evenly spaced timestamps, pass
+ * through a buffer and are blended between two frames.
+ *
+ * The buffer adapts: it measures how late frames arrive and keeps just enough
+ * delay for that (DELAY_MIN_NS..DELAY_MAX_NS); when Wi-Fi calms down it slowly
+ * shrinks again. Should a frame still be too late, the bar does not freeze:
+ * it keeps falling as if the sound were fading (COAST). A spectrum analyser
+ * rises instantly anyway, so the late frame then just looks like a beat.
  *
  * Drawn sparingly: the dark grid and the fully lit bar are prepared as bitmaps.
  * A frame is only drawn when a column visibly changes, and then only the strip
@@ -49,17 +55,24 @@ class SpectrumBar extends SurfaceView implements SurfaceHolder.Callback, Choreog
 
     private static final int N = 40, M = 10;
     private static final long PERIOD_NS = 33_333_333L;      // 30 fps = rate of the data from the Pi
-    private static final long PLAYOUT_NS = 50_000_000L;     // buffer against Wi-Fi jitter
+    // Adaptive buffer against Wi-Fi jitter: delay = largest recent lateness + margin
+    private static final long DELAY_MIN_NS = 30_000_000L, DELAY_MAX_NS = 150_000_000L;
+    private static final long DELAY_START_NS = 50_000_000L, DELAY_MARGIN_NS = 10_000_000L;
+    private static final long LATE_DECAY_NS_PER_S = 5_000_000L;   // lateness is forgotten this fast
+    private static final long SLACK_NS = 5_000_000L;        // tolerance before adjusting the speed
+    private static final float CATCH_UP = 1.05f, HOLD_BACK = .9f;  // playback speed to shrink / grow the delay
     private static final long RESYNC_NS = 150_000_000L;     // larger deviation: restart the timing
     private static final long STALE_NS = 1_000_000_000L;    // no more data: bars fall
     private static final long SIGNAL_NS = 4_000_000_000L;   // keep showing this long without signal
     private static final long IDLE_MS = 200;                // bar off: check this often
     // Motion per 1/30 s: rise immediately, fraction of the fall to the new value, peak fall
     private static final float FALL = .6f, PEAK_DROP = .04f;
+    private static final float COAST = .8f;                 // frame too late: values fade by this per 1/30 s
     private static final int[][] BANDS = {{0, 5}, {5, 8}, {8, 10}};  // rows [from, to) per colour
     private static final int CAP = 8;                       // frames in the buffer
 
     private volatile long lastData = 0, lastSignal = 0;     // System.nanoTime()
+    private volatile long delay = DELAY_START_NS;           // desired playout delay (network thread sets it)
     private volatile boolean allowed = false, dialogOpen = false, displayOff = false;
     private volatile String url = "";
     private volatile int[] colors = {0xFF3E8C9C, 0xFFE9A24F, 0xFFF2E6D0};  // low, mid, high
@@ -74,7 +87,7 @@ class SpectrumBar extends SurfaceView implements SurfaceHolder.Callback, Choreog
 
     // Used by the network thread only
     private final int[] raw = new int[256];
-    private long lastStamp = 0;
+    private long lastStamp = 0, lastArrival = 0, peakLate = DELAY_START_NS - DELAY_MARGIN_NS;
 
     // Used by the drawing thread only
     private Choreographer choreo;
@@ -82,7 +95,10 @@ class SpectrumBar extends SurfaceView implements SurfaceHolder.Callback, Choreog
     private final float[] lv = new float[N], pk = new float[N], tg = new float[N];
     private final int[] lit = new int[N], peak = new int[N], shown = new int[N];
     private boolean visible, first, full;
-    private long prevFrame;
+    private long prevFrame, play, newest;      // play: playout clock, in the timebase of the stamps
+    private final float[] coast = new float[N];  // last values from the buffer, fading during a gap
+    private int statFrames, statDry;             // for the log line every 30 s
+    private long statSince;
     private final Runnable resume = new Runnable() {
         @Override
         public void run() { if (drawing) choreo.postFrameCallback(SpectrumBar.this); }
@@ -181,6 +197,16 @@ class SpectrumBar extends SurfaceView implements SurfaceHolder.Callback, Choreog
         stamp = Math.max(stamp, lastStamp + 1);
         lastStamp = stamp;
 
+        // How late did this frame arrive compared with its even timestamp? The largest
+        // recent lateness decides the delay; it is forgotten slowly when Wi-Fi calms down.
+        long late = now - stamp;
+        if (lastArrival != 0)
+            peakLate -= (now - lastArrival) * LATE_DECAY_NS_PER_S / 1_000_000_000L;
+        lastArrival = now;
+        peakLate = Math.max(peakLate, DELAY_MIN_NS - DELAY_MARGIN_NS);
+        if (late > peakLate) peakLate = late;
+        delay = Math.max(DELAY_MIN_NS, Math.min(DELAY_MAX_NS, peakLate + DELAY_MARGIN_NS));
+
         float sum = 0;
         synchronized (bufLock) {
             if (bufCount == CAP) { bufHead = (bufHead + 1) % CAP; bufCount--; }  // drop the oldest
@@ -197,15 +223,22 @@ class SpectrumBar extends SurfaceView implements SurfaceHolder.Callback, Choreog
         if (sum > .2f) lastSignal = now;
     }
 
-    /** Value at time t from the buffer, blended between two frames. */
-    private boolean sample(long t, float[] out) {
+    private static final int NONE = 0, OK = 1, DRY = 2;
+
+    /**
+     * Value at time t from the buffer, blended between two frames. DRY: t lies beyond
+     * the newest frame (it is late); out stays untouched, newest is its timestamp.
+     */
+    private int sample(long t, float[] out) {
         synchronized (bufLock) {
-            if (bufCount == 0) return false;
+            if (bufCount == 0) return NONE;
             // drop frames that are completely in the past
             while (bufCount >= 2 && bufAt[(bufHead + 1) % CAP] <= t) {
                 bufHead = (bufHead + 1) % CAP;
                 bufCount--;
             }
+            newest = bufAt[(bufHead + bufCount - 1) % CAP];
+            if (t > newest) return DRY;
             int a = bufHead, b = (a + 1) % CAP;
             float[] va = bufVal[a];
             long span = bufCount >= 2 ? bufAt[b] - bufAt[a] : 0;
@@ -217,7 +250,7 @@ class SpectrumBar extends SurfaceView implements SurfaceHolder.Callback, Choreog
                 float[] vb = bufVal[b];
                 for (int i = 0; i < N; i++) out[i] = va[i] + (vb[i] - va[i]) * f;
             }
-            return true;
+            return OK;
         }
     }
 
@@ -237,8 +270,10 @@ class SpectrumBar extends SurfaceView implements SurfaceHolder.Callback, Choreog
                 first = true;
                 full = true;
                 prevFrame = 0;
+                play = 0;
                 Arrays.fill(lv, 0);
                 Arrays.fill(pk, 0);
+                Arrays.fill(coast, 0);
                 Arrays.fill(shown, -1);
                 drawing = true;
                 choreo.postFrameCallback(SpectrumBar.this);
@@ -277,13 +312,48 @@ class SpectrumBar extends SurfaceView implements SurfaceHolder.Callback, Choreog
                 Arrays.fill(shown, -1);
             }
             prevFrame = 0;
+            play = 0;
             loop.postDelayed(resume, IDLE_MS);
             return;
         }
         // Motion by the time actually elapsed, in units of 1/30 s
-        float u = prevFrame == 0 ? 1f : Math.min(3f, (frameNs - prevFrame) / (float) PERIOD_NS);
+        long dt = prevFrame == 0 ? PERIOD_NS : Math.min(3 * PERIOD_NS, frameNs - prevFrame);
+        float u = dt / (float) PERIOD_NS;
         prevFrame = frameNs;
-        if (frameNs - lastData > STALE_NS || !sample(frameNs - PLAYOUT_NS, tg)) Arrays.fill(tg, 0);
+
+        // Playout clock: runs at normal speed, slightly faster or slower to reach the desired
+        // delay without visible jumps; restarts after a long gap
+        long d = delay;
+        if (play == 0 || frameNs - play > d + RESYNC_NS || play > frameNs) {
+            play = frameNs - d;
+        } else {
+            long cur = frameNs - play;
+            float speed = cur > d + SLACK_NS ? CATCH_UP : (cur < d - SLACK_NS ? HOLD_BACK : 1f);
+            play += (long) (dt * speed);
+        }
+
+        float coastK = (float) Math.pow(COAST, u);
+        int st = frameNs - lastData > STALE_NS ? NONE : sample(play, tg);
+        statFrames++;
+        if (st == DRY) statDry++;
+        if (statSince == 0) statSince = frameNs;
+        if (frameNs - statSince >= 30_000_000_000L) {
+            Log.i("NowPlaying", String.format(java.util.Locale.ROOT, "bar: delay %d ms, late frames %.1f %%",
+                    (frameNs - play) / 1_000_000L, 100f * statDry / statFrames));
+            statFrames = statDry = 0;
+            statSince = frameNs;
+        }
+        if (st == OK) {
+            System.arraycopy(tg, 0, coast, 0, N);
+        } else if (st == DRY) {
+            // Frame is late: stop the clock at the newest frame (the delay grows by the wait)
+            // and let the values fade instead of freezing them
+            play = newest;
+            for (int i = 0; i < N; i++) tg[i] = coast[i] *= coastK;
+        } else {
+            Arrays.fill(tg, 0);
+            Arrays.fill(coast, 0);
+        }
         float fallK = 1f - (float) Math.pow(1f - FALL, u), drop = PEAK_DROP * u;
 
         int[] col = colors;

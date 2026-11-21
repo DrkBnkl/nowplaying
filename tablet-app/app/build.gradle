@@ -11,8 +11,8 @@ android {
         minSdk 21
         // Deliberately low: simple permission model, runs fine on Android 7
         targetSdk 28
-        versionCode 12
-        versionName '1.11'
+        versionCode 13
+        versionName '1.12'
     }
 
     // Fixed key checked into the project so updates install without uninstalling first.
