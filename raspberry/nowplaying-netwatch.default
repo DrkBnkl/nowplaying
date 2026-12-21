@@ -1,0 +1,17 @@
+# Settings for the network watchdog. After changes:
+#   sudo systemctl restart nowplaying-netwatch
+
+# Seconds between checks (two pings to the router)
+CHECK_EVERY=30
+# Seconds without network until the Wi-Fi is restarted, and how often that is
+# repeated while the network stays away
+WIFI_RESTART_AFTER=120
+WIFI_RETRY=900
+# Reboot the Pi if the network stays away: yes / no
+REBOOT=yes
+# Seconds without network until the reboot
+REBOOT_AFTER=300
+# After a reboot that did not help (router off), wait this long before the next one
+REBOOT_PAUSE=21600
+# Address to ping. Empty = the router (default gateway)
+PING_HOST=

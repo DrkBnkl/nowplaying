@@ -3,19 +3,23 @@
 #   - spectrum tap (ALSA device "nowplaying") + service nowplaying-spectrum (port 8090)
 #   - display server nowplaying (port 8080), the tablet connects here
 #   - Spotify Connect "PlexAmpPi" (Raspotify), plays through the same tap
+#   - network watchdog nowplaying-netwatch (restarts Wi-Fi, reboots if the network stays away)
 #
 # Usage:  sudo ./install.sh                 everything
 #         sudo ./install.sh --no-spotify    without Spotify Connect
+#         sudo ./install.sh --no-netwatch   without the network watchdog
 #         sudo CARD=sndrpihifiberry ./install.sh   (specify the sound card yourself)
 set -e
 cd "$(dirname "$0")"
 [ "$(id -u)" = 0 ] || { echo "Please run with sudo."; exit 1; }
 
 SPOTIFY=1
+NETWATCH=1
 SPOTIFY_NAME=${SPOTIFY_NAME:-PlexAmpPi}
 for a in "$@"; do
   case "$a" in
     --no-spotify) SPOTIFY=0 ;;
+    --no-netwatch) NETWATCH=0 ;;
     *) echo "Unknown option: $a"; exit 1 ;;
   esac
 done
@@ -108,8 +112,17 @@ if [ "$SPOTIFY" = 1 ]; then
   systemctl restart raspotify
 fi
 
+# --- Network watchdog ---
+if [ "$NETWATCH" = 1 ]; then
+  install -m 755 np-net-watchdog             /usr/local/bin/np-net-watchdog
+  install -m 644 nowplaying-netwatch.service /etc/systemd/system/nowplaying-netwatch.service
+  [ -f /etc/default/nowplaying-netwatch ] || install -m 644 nowplaying-netwatch.default /etc/default/nowplaying-netwatch
+fi
+
 systemctl daemon-reload
-for s in nowplaying-spectrum nowplaying; do
+SERVICES="nowplaying-spectrum nowplaying"
+[ "$NETWATCH" = 1 ] && SERVICES="$SERVICES nowplaying-netwatch"
+for s in $SERVICES; do
   systemctl enable "$s"
   systemctl restart "$s"
 done
@@ -128,6 +141,7 @@ echo "  Display:         http://$IP:8080      (enter this address in the tablet 
 echo "  Status:          http://$IP:8080/setup"
 echo "  Spectrum:        curl http://$IP:8090/status"
 [ "$SPOTIFY" = 1 ] && echo "  Spotify Connect: \"$SPOTIFY_NAME\" shows up as a speaker in the Spotify app."
+[ "$NETWATCH" = 1 ] && echo "  Watchdog:        restarts Wi-Fi / reboots when the router is unreachable (/etc/default/nowplaying-netwatch)"
 echo "Restart Caldera so it uses the new default device:"
 echo "  systemctl --user restart caldera-music   (as the Caldera user)"
 echo "To undo:  sudo ./uninstall.sh"

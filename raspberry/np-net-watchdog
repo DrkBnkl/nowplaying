@@ -1,0 +1,139 @@
+#!/bin/bash
+# Network watchdog for the Pi: brings it back by itself when it drops off the network.
+#
+# Every CHECK_EVERY seconds it pings the router (the default gateway). If that fails
+# continuously:
+#   after WIFI_RESTART_AFTER s  restart the Wi-Fi (and again every WIFI_RETRY s)
+#   after REBOOT_AFTER s        reboot the Pi
+# After a reboot that did not bring the network back (router off, Wi-Fi password changed)
+# it does not reboot again for REBOOT_PAUSE seconds, so the Pi never ends up in a reboot loop.
+#
+# What it did is logged to the journal and, since that is lost on reboot, also to
+# /var/lib/nowplaying-netwatch/log.
+#
+# Settings: /etc/default/nowplaying-netwatch.  DRY_RUN=1 only prints what it would do.
+
+CHECK_EVERY=${CHECK_EVERY:-30}
+WIFI_RESTART_AFTER=${WIFI_RESTART_AFTER:-120}
+WIFI_RETRY=${WIFI_RETRY:-900}
+REBOOT=${REBOOT:-yes}
+REBOOT_AFTER=${REBOOT_AFTER:-300}
+REBOOT_PAUSE=${REBOOT_PAUSE:-21600}
+PING_HOST=${PING_HOST:-}
+DRY_RUN=${DRY_RUN:-}
+STATE=${STATE_DIRECTORY:-/var/lib/nowplaying-netwatch}
+STATE=${STATE%%:*}
+STAMP=$STATE/rebooted
+LOG=$STATE/log
+
+uptime_s() { awk '{print int($1)}' /proc/uptime; }
+
+run() {
+  if [ -n "$DRY_RUN" ]; then echo "  (dry run) $*"; else "$@"; fi
+}
+
+# Journal only
+say() { echo "$1"; }
+
+# Journal and the log file that survives a reboot (last 100 lines)
+note() {
+  say "$1"
+  [ -n "$DRY_RUN" ] && return
+  echo "$(date '+%F %T') $1" >> "$LOG" 2>/dev/null || return
+  tail -n 100 "$LOG" > "$LOG.new" 2>/dev/null && mv "$LOG.new" "$LOG"
+}
+
+target() {
+  if [ -n "$PING_HOST" ]; then echo "$PING_HOST"; return; fi
+  ip -4 route show default 2>/dev/null |
+    awk '{for (i = 1; i < NF; i++) if ($i == "via") {print $(i + 1); exit}}'
+}
+
+# Reachable = the router answers at least one of two pings. Without a default route
+# (Wi-Fi not connected) there is nothing to ping: not reachable.
+reachable() {
+  local t
+  t=$(target)
+  [ -n "$t" ] && ping -c 2 -W 3 -q "$t" >/dev/null 2>&1
+}
+
+wifi_iface() {
+  local d
+  for d in /sys/class/net/*/wireless; do
+    [ -e "$d" ] && { basename "$(dirname "$d")"; return; }
+  done
+}
+
+restart_wifi() {
+  local dev
+  dev=$(wifi_iface)
+  if [ -z "$dev" ]; then say "No Wi-Fi interface to restart"; return; fi
+  if command -v nmcli >/dev/null 2>&1 && systemctl -q is-active NetworkManager; then
+    # Wi-Fi switched off on purpose (e.g. the Pi is meant to use the cable): leave it off
+    if [ "$(nmcli -t -f WIFI radio 2>/dev/null)" != enabled ]; then
+      say "Wi-Fi is switched off in NetworkManager: leaving it off"
+      return
+    fi
+    run nmcli radio wifi off
+    sleep 5
+    run nmcli radio wifi on
+  else
+    run ip link set "$dev" down
+    sleep 5
+    run ip link set "$dev" up
+  fi
+}
+
+# Did we already reboot for this outage, less than REBOOT_PAUSE seconds ago?
+rebooted_recently() {
+  [ -f "$STAMP" ] || return 1
+  local age=$(( $(date +%s) - $(stat -c %Y "$STAMP" 2>/dev/null || echo 0) ))
+  [ "$age" -ge 0 ] && [ "$age" -lt "$REBOOT_PAUSE" ]
+}
+
+say "Network watchdog: Wi-Fi restart after ${WIFI_RESTART_AFTER}s, reboot after ${REBOOT_AFTER}s (reboot: $REBOOT)${DRY_RUN:+, dry run}"
+
+down_since=0     # uptime at the first failed check, 0 = network is fine
+next_wifi=0      # outage duration at which the Wi-Fi is restarted next
+acted=0          # something was done during this outage
+held=0           # the "not rebooting again" message was already logged
+
+while :; do
+  if reachable; then
+    if [ "$acted" = 1 ]; then
+      note "Network is back after $(( $(uptime_s) - down_since )) s"
+    fi
+    down_since=0; acted=0; held=0
+    [ -z "$DRY_RUN" ] && [ -f "$STAMP" ] && rm -f "$STAMP"
+  else
+    now=$(uptime_s)
+    if [ "$down_since" = 0 ]; then
+      down_since=$now
+      next_wifi=$WIFI_RESTART_AFTER
+    fi
+    gone=$(( now - down_since ))
+    if [ "$REBOOT" = yes ] && [ "$gone" -ge "$REBOOT_AFTER" ] && ! rebooted_recently; then
+      note "No network for $gone s: rebooting"
+      if [ -z "$DRY_RUN" ]; then
+        touch "$STAMP"
+        sync
+      fi
+      run systemctl reboot
+      [ -n "$DRY_RUN" ] && exit 0
+      sleep 120
+    elif [ "$gone" -ge "$next_wifi" ]; then
+      if [ "$acted" = 0 ]; then
+        note "No network for $gone s (router: $(target || true)): restarting Wi-Fi"
+      else
+        say "Still no network after $gone s: restarting Wi-Fi again"
+      fi
+      acted=1
+      next_wifi=$(( gone + WIFI_RETRY ))
+      restart_wifi
+    elif [ "$REBOOT" = yes ] && [ "$gone" -ge "$REBOOT_AFTER" ] && [ "$held" = 0 ]; then
+      held=1
+      note "Still no network after the last reboot: not rebooting again for now, retrying Wi-Fi every ${WIFI_RETRY}s"
+    fi
+  fi
+  sleep "$CHECK_EVERY"
+done

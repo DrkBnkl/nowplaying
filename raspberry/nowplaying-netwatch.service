@@ -1,0 +1,15 @@
+[Unit]
+Description=Now Playing network watchdog (restarts Wi-Fi, reboots if the network stays away)
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/nowplaying-netwatch
+ExecStart=/usr/local/bin/np-net-watchdog
+StateDirectory=nowplaying-netwatch
+Nice=5
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
