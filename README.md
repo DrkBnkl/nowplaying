@@ -26,6 +26,7 @@ The spectrum is computed from the audio passing through the Pi, so music playing
 - **Only one source at a time:** the WiiM switches to its optical input by itself when music starts on the Pi; the Pi pauses when the WiiM starts its own music; Plex and Spotify on the Pi never play at once.
 - **Display:** 40-band LED spectrum at 30 frames/s in the cover's colors, crossfade on track change, three layouts (full, without spectrum, cover only).
 - **Tablet app:** full screen, native spectrum drawing, display on/off, self-healing watchdog, autostart. Runs on Android 5+.
+- **Unattended Pi:** a network watchdog restarts the Wi-Fi and, if the network stays away, reboots the Pi, so it comes back by itself after dropping off the network.
 
 ## How it works
 
