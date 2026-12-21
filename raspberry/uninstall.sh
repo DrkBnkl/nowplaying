@@ -5,12 +5,13 @@
 set -e
 [ "$(id -u)" = 0 ] || { echo "Please run with sudo."; exit 1; }
 
-for s in nowplaying nowplaying-spectrum; do
+for s in nowplaying nowplaying-spectrum nowplaying-netwatch; do
   systemctl disable --now "$s" 2>/dev/null || true
 done
 rm -f /etc/systemd/system/nowplaying.service /etc/systemd/system/nowplaying-spectrum.service \
       /usr/local/bin/np-server /usr/local/bin/np-spectrum-feed /usr/local/bin/np-spectrum-server \
-      /usr/local/bin/np-librespot-event
+      /usr/local/bin/np-librespot-event \
+      /etc/systemd/system/nowplaying-netwatch.service /usr/local/bin/np-net-watchdog
 rm -rf /usr/local/share/nowplaying
 systemctl daemon-reload
 [ -f /etc/asound.conf ] && sed -i '/# >>> nowplaying-spectrum/,/# <<< nowplaying-spectrum/d' /etc/asound.conf
@@ -23,5 +24,5 @@ elif [ -f /etc/raspotify/conf.vor-nowplaying ]; then
   systemctl restart raspotify 2>/dev/null || true
 fi
 
-echo "Removed. The settings in /etc/default/nowplaying and /etc/default/nowplaying-spectrum"
-echo "are kept (you can delete them). Restart Caldera afterwards."
+echo "Removed. The settings in /etc/default/nowplaying, /etc/default/nowplaying-spectrum and"
+echo "/etc/default/nowplaying-netwatch are kept (you can delete them). Restart Caldera afterwards."

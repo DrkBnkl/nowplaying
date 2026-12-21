@@ -7,6 +7,7 @@ The Pi sits on the WiiM's optical input. It runs the display server, which polls
 | `nowplaying` | 8080 | Display server: page, track info, covers, commands. Status page: `/setup` |
 | `nowplaying-spectrum` | 8090 | 40 frequency bands, ~30×/s (Server-Sent Events) |
 | `raspotify` | – | Spotify Connect device (default name "PlexAmpPi") |
+| `nowplaying-netwatch` | – | Network watchdog: restarts Wi-Fi, reboots if the network stays away |
 
 [Caldera Music](https://forums.plex.tv/t/plexamp-updates-and-caldera-music/939563) (the headless successor to Plexamp headless) runs as before and is controlled from the Plexamp app. The ALSA device `nowplaying` passes the audio to the card unchanged and feeds a copy to the spectrum service; if that falls behind, the copy is dropped and the music keeps playing.
 
@@ -31,7 +32,7 @@ scp -r raspberry <user>@<Pi>:
 ssh <user>@<Pi> 'cd raspberry && sudo ./install.sh'
 ```
 
-The script finds the HiFiBerry (or use `CARD=<name>`), installs the programs, services and `python3-numpy`, makes `nowplaying` the default ALSA device, installs and configures Raspotify (skip with `--no-spotify`) and creates `/etc/default/nowplaying` unless it already exists. Backups of changed files end in `.vor-nowplaying`. Afterwards restart Caldera: `systemctl --user restart caldera-music`.
+The script finds the HiFiBerry (or use `CARD=<name>`), installs the programs, services and `python3-numpy`, makes `nowplaying` the default ALSA device, installs and configures Raspotify (skip with `--no-spotify`), installs the network watchdog (skip with `--no-netwatch`) and creates `/etc/default/nowplaying` unless it already exists. Backups of changed files end in `.vor-nowplaying`. Afterwards restart Caldera: `systemctl --user restart caldera-music`.
 
 Uninstall with `sudo ./uninstall.sh` (add `--spotify` to remove Raspotify too).
 
@@ -61,6 +62,15 @@ librespot can't be controlled locally, so the switch, buttons and playlists for 
 
 `/etc/default/nowplaying-spectrum`: `DELAY_MS` (raise if the bars run ahead of the sound), `RANGE_DB` (smaller = livelier), `TILT_DB` (treble boost).
 
+## Network watchdog
+
+A Pi on Wi-Fi occasionally drops off the network and stays away until someone pulls the plug. `nowplaying-netwatch` pings the router every 30 s and recovers by itself:
+
+- after 2 minutes without an answer it restarts the Wi-Fi (and again every 15 minutes),
+- after 5 minutes it reboots the Pi.
+
+If a reboot did not bring the network back (router off, Wi-Fi password changed), it does not reboot again for 6 hours, so there is no reboot loop. What it did is kept in `/var/lib/nowplaying-netwatch/log`, which survives the reboot. Timings and `REBOOT=no` are in `/etc/default/nowplaying-netwatch`. To see what it would do without touching anything: `DRY_RUN=1 PING_HOST=192.0.2.1 np-net-watchdog`.
+
 Spotify is lowered by 2 dB (`SPOTIFY_PREGAIN` in `install.sh`) to match Caldera at volume 100; set the volume on the amplifier only. `http://<Pi>:8090/status` reports `level_db` to compare sources.
 
 ## API
@@ -80,6 +90,7 @@ POST requests need the header `X-NowPlaying: 1` (blocks cross-site requests from
 |---|---|
 | Display stays off or shows an error | `http://<Pi>:8080/setup`, `systemctl status nowplaying` |
 | No LED bar | `curl http://localhost:8090/status` (`"active": true`?) |
+| Pi was unreachable for a while | `sudo cat /var/lib/nowplaying-netwatch/log`, `journalctl -u nowplaying-netwatch` |
 | Music stops or skips by itself | `journalctl -u nowplaying`: every command is logged with its sender ("Command stop (caldera) from …"), and so is every automatic pause ("Automatic …"). |
 | One source silent | The other still holds the sound card; the server sorts it out within ~10 s. Is the WiiM on the optical input? |
 | Spotify switch missing | `/setup` shows whether Spotify control is set up; check `SPOTIFY_CLIENT_ID` and `spotify.json`. |
